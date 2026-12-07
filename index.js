@@ -6,6 +6,7 @@ class Redis {
     this.config = config;
     this.logger = logger;
     this.clients = [];
+    this.objectClients = new Map();
   }
 
   /**
@@ -16,7 +17,7 @@ class Redis {
   async makeClient(selectedDb, connectNow) {
     const i = this.clients.length+1;
     const logger = this.logger;
-    const redisconf = this.config.get('redis');
+    const redisconf = this.config.get('redis') || {};
     let params = {};
     if (redisconf.url) {
       params.url = redisconf.url;
@@ -29,7 +30,7 @@ class Redis {
       if (redisconf.pass) params.password = redisconf.pass;
       if (redisconf.tls) params.tls = (redisconf.tls === true);
     }
-    params.database = selectedDb || 0;
+    if (selectedDb !== undefined) params.database = selectedDb;
     
     const client = redis.createClient(params);
 
@@ -54,9 +55,20 @@ class Redis {
     });
 
     this.clients.push(client);
+    client.once("end", () => {
+      const index = this.clients.indexOf(client);
+      if (index >= 0) this.clients.splice(index, 1);
+    });
 
     if (typeof(connectNow) === 'undefined' || connectNow === true) {
-      await client.connect();
+      try {
+        await client.connect();
+      } catch (error) {
+        if (client.isOpen) client.destroy();
+        const index = this.clients.indexOf(client);
+        if (index >= 0) this.clients.splice(index, 1);
+        throw error;
+      }
     }
     return client;
   }
@@ -66,52 +78,45 @@ class Redis {
    */
   async disposeAllClients() {
     const logger = this.logger;
-    let i = 1;
-
-    for await (const cli of this.clients) {
-      try {
-        await cli.disconnect();
-      } catch (err) {
-        logger.error(`Redis disposeAllClients error: ${err.message}`);
-      }
-      i++;
+    this.objectClients.clear();
+    const clients = this.clients.splice(0);
+    const results = await Promise.allSettled(clients.map(async client => {
+      if (client.isOpen) await client.close();
+    }));
+    const failures = results.filter(result => result.status === "rejected");
+    if (failures.length) {
+      throw new AggregateError(failures.map(result => result.reason), "Redis shutdown failed");
     }
-    logger.info(`Redis disposeAllClients: all ${this.clients.length} clients closed`);
+    logger.info(`Redis disposeAllClients: all ${clients.length} clients closed`);
   }
 
-  /**
-   * Shortcut to set store an object at $key 
-   */
-  async setObject(key, val, selectedDb) {
-    selectedDb = selectedDb || 0;
-    try {
-      const cli = await this.makeClient(selectedDb);
-      const jval = JSON.stringify(val);
-      await cli.set(key, jval);
-      await cli.disconnect();
-    } catch (err) {
-      this.logger.error(`Redis putJson error: ${err.message}`);
-    }
+  async stop() {
+    await this.disposeAllClients();
   }
 
-  /**
-   * Shortcut to read value at $key
-   * returns parsed json or null
-   */
+  objectClient(selectedDb) {
+    if (!this.objectClients.has(selectedDb)) {
+      const connection = this.makeClient(selectedDb);
+      this.objectClients.set(selectedDb, connection);
+      const forget = () => {
+        if (this.objectClients.get(selectedDb) === connection) this.objectClients.delete(selectedDb);
+      };
+      connection.then(client => client.once("end", forget), forget);
+    }
+    return this.objectClients.get(selectedDb);
+  }
+
+  async setObject(key, value, selectedDb) {
+    const data = JSON.stringify(value);
+    const client = await this.objectClient(selectedDb);
+    await client.set(key, data);
+  }
+
   async getObject(key, selectedDb) {
-    selectedDb = selectedDb || 0;
-    try {
-      const cli = await this.makeClient(selectedDb);
-      const val = await cli.get(key);
-      const ret = JSON.parse(val);
-      await cli.disconnect();
-      return ret;
-    } catch (err) {
-      this.logger.error(`Redis getJson error: ${err.message}`);
-      return null;
-    }
+    const client = await this.objectClient(selectedDb);
+    const value = await client.get(key);
+    return value === null ? null : JSON.parse(value);
   }
-
 }
 
 module.exports = Redis;
