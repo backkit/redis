@@ -54,6 +54,10 @@ class Redis {
     });
 
     this.clients.push(client);
+    client.once("end", () => {
+      const index = this.clients.indexOf(client);
+      if (index >= 0) this.clients.splice(index, 1);
+    });
 
     if (typeof(connectNow) === 'undefined' || connectNow === true) {
       await client.connect();
@@ -66,31 +70,31 @@ class Redis {
    */
   async disposeAllClients() {
     const logger = this.logger;
-    let i = 1;
-
-    for await (const cli of this.clients) {
-      try {
-        await cli.disconnect();
-      } catch (err) {
-        logger.error(`Redis disposeAllClients error: ${err.message}`);
-      }
-      i++;
+    const clients = this.clients.splice(0);
+    const results = await Promise.allSettled(clients.map(async client => {
+      if (client.isOpen) await client.close();
+    }));
+    const failures = results.filter(result => result.status === "rejected");
+    if (failures.length) {
+      throw new AggregateError(failures.map(result => result.reason), "Redis shutdown failed");
     }
-    logger.info(`Redis disposeAllClients: all ${this.clients.length} clients closed`);
+    logger.info(`Redis disposeAllClients: all ${clients.length} clients closed`);
   }
 
   /**
    * Shortcut to set store an object at $key 
    */
+  async stop() {
+    await this.disposeAllClients();
+  }
+
   async setObject(key, val, selectedDb) {
-    selectedDb = selectedDb || 0;
+    const data = JSON.stringify(val);
+    const client = await this.makeClient(selectedDb);
     try {
-      const cli = await this.makeClient(selectedDb);
-      const jval = JSON.stringify(val);
-      await cli.set(key, jval);
-      await cli.disconnect();
-    } catch (err) {
-      this.logger.error(`Redis putJson error: ${err.message}`);
+      await client.set(key, data);
+    } finally {
+      if (client.isOpen) await client.close();
     }
   }
 
@@ -99,16 +103,12 @@ class Redis {
    * returns parsed json or null
    */
   async getObject(key, selectedDb) {
-    selectedDb = selectedDb || 0;
+    const client = await this.makeClient(selectedDb);
     try {
-      const cli = await this.makeClient(selectedDb);
-      const val = await cli.get(key);
-      const ret = JSON.parse(val);
-      await cli.disconnect();
-      return ret;
-    } catch (err) {
-      this.logger.error(`Redis getJson error: ${err.message}`);
-      return null;
+      const value = await client.get(key);
+      return value === null ? null : JSON.parse(value);
+    } finally {
+      if (client.isOpen) await client.close();
     }
   }
 
