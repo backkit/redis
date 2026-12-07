@@ -6,6 +6,7 @@ class Redis {
     this.config = config;
     this.logger = logger;
     this.clients = [];
+    this.objectClients = new Map();
   }
 
   /**
@@ -16,7 +17,7 @@ class Redis {
   async makeClient(selectedDb, connectNow) {
     const i = this.clients.length+1;
     const logger = this.logger;
-    const redisconf = this.config.get('redis');
+    const redisconf = this.config.get('redis') || {};
     let params = {};
     if (redisconf.url) {
       params.url = redisconf.url;
@@ -29,7 +30,7 @@ class Redis {
       if (redisconf.pass) params.password = redisconf.pass;
       if (redisconf.tls) params.tls = (redisconf.tls === true);
     }
-    params.database = selectedDb || 0;
+    if (selectedDb !== undefined) params.database = selectedDb;
     
     const client = redis.createClient(params);
 
@@ -60,7 +61,14 @@ class Redis {
     });
 
     if (typeof(connectNow) === 'undefined' || connectNow === true) {
-      await client.connect();
+      try {
+        await client.connect();
+      } catch (error) {
+        if (client.isOpen) client.destroy();
+        const index = this.clients.indexOf(client);
+        if (index >= 0) this.clients.splice(index, 1);
+        throw error;
+      }
     }
     return client;
   }
@@ -70,6 +78,7 @@ class Redis {
    */
   async disposeAllClients() {
     const logger = this.logger;
+    this.objectClients.clear();
     const clients = this.clients.splice(0);
     const results = await Promise.allSettled(clients.map(async client => {
       if (client.isOpen) await client.close();
@@ -81,37 +90,33 @@ class Redis {
     logger.info(`Redis disposeAllClients: all ${clients.length} clients closed`);
   }
 
-  /**
-   * Shortcut to set store an object at $key 
-   */
   async stop() {
     await this.disposeAllClients();
   }
 
-  async setObject(key, val, selectedDb) {
-    const data = JSON.stringify(val);
-    const client = await this.makeClient(selectedDb);
-    try {
-      await client.set(key, data);
-    } finally {
-      if (client.isOpen) await client.close();
+  objectClient(selectedDb) {
+    if (!this.objectClients.has(selectedDb)) {
+      const connection = this.makeClient(selectedDb);
+      this.objectClients.set(selectedDb, connection);
+      const forget = () => {
+        if (this.objectClients.get(selectedDb) === connection) this.objectClients.delete(selectedDb);
+      };
+      connection.then(client => client.once("end", forget), forget);
     }
+    return this.objectClients.get(selectedDb);
   }
 
-  /**
-   * Shortcut to read value at $key
-   * returns parsed json or null
-   */
+  async setObject(key, value, selectedDb) {
+    const data = JSON.stringify(value);
+    const client = await this.objectClient(selectedDb);
+    await client.set(key, data);
+  }
+
   async getObject(key, selectedDb) {
-    const client = await this.makeClient(selectedDb);
-    try {
-      const value = await client.get(key);
-      return value === null ? null : JSON.parse(value);
-    } finally {
-      if (client.isOpen) await client.close();
-    }
+    const client = await this.objectClient(selectedDb);
+    const value = await client.get(key);
+    return value === null ? null : JSON.parse(value);
   }
-
 }
 
 module.exports = Redis;
